@@ -16,6 +16,7 @@
 #import "WQArchive.h"
 #import "WQLaunchServices.h"
 #import "WQLocalization.h"
+#import "WQTrash.h"
 #import "WQUI.h"
 #import "WQTheme.h"
 #import <UIKit/UIKit.h>
@@ -32,6 +33,7 @@
 #import <sys/mount.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <math.h>
 
 @implementation WQWebEntry
 @end
@@ -198,6 +200,19 @@ static BOOL WQWebSend(int fd, const void *bytes, size_t length)
 @property (nonatomic, strong, nullable) NSDate *modified;
 @end
 @implementation WQWebItem
+@end
+
+@interface WQWebServer ()
+- (void)handleMCP:(int)fd headers:(NSDictionary<NSString *, NSString *> *)headers early:(NSData *)early;
+- (NSArray<NSDictionary *> *)mcpTools;
+- (NSDictionary *)mcpToolCall:(NSString *)name arguments:(NSDictionary *)arguments;
+- (NSArray<NSDictionary *> *)mcpResources;
+- (NSDictionary *)mcpReadResource:(NSString *)uri;
+- (NSArray<NSDictionary *> *)mcpPrompts;
+- (NSDictionary *)mcpGetPrompt:(NSString *)name arguments:(NSDictionary *)arguments;
+- (NSDictionary *)mcpComplete:(NSDictionary *)params;
+- (void)respondMCP:(int)fd status:(int)status object:(NSDictionary *)object version:(nullable NSString *)version;
+- (int)mcpOpenRegularPath:(NSString *)path expected:(const struct stat *)expected;
 @end
 
 // Bytes promised to uploads in progress, across all servers.
@@ -547,6 +562,15 @@ static NSString *WQWebRealPath(NSString *path)
                  head:isHead extra:@{@"WWW-Authenticate": @"Basic realm=\"WQ Files\", charset=\"UTF-8\""}];
         return;
     }
+    if ([target isEqualToString:@"/mcp"]) {
+        if ([method isEqualToString:@"POST"]) {
+            NSUInteger bodyStart = end.location + 4;
+            [self handleMCP:fd headers:headers early:[buffer subdataWithRange:NSMakeRange(bodyStart, buffer.length - bodyStart)]];
+        } else {
+            [self respond:fd status:405 type:@"application/json" body:[NSData data] head:NO extra:@{@"Allow": @"POST"}];
+        }
+        return;
+    }
     if ([method isEqualToString:@"PUT"]) {
         NSUInteger bodyStart = end.location + 4;
         [self handleUpload:fd target:target headers:headers
@@ -617,6 +641,735 @@ static NSString *WQWebRealPath(NSString *path)
         }
         [self sendZip:fd path:path components:components head:isHead];
     }
+}
+
+#pragma mark MCP
+
+static const NSUInteger kWQWebMCPMaxBody = 4 * 1024 * 1024;
+static const NSUInteger kWQWebMCPMaxRead = 512 * 1024;
+static const NSUInteger kWQWebMCPMaxWrite = 2 * 1024 * 1024;
+
+static BOOL WQWebMCPVersionSupported(NSString *version)
+{
+    return version.length && [@[@"2025-11-25", @"2025-06-18", @"2025-03-26"] containsObject:version];
+}
+
+static BOOL WQWebMCPAcceptsType(NSString *header, NSString *wanted)
+{
+    for (NSString *part in [header componentsSeparatedByString:@","]) {
+        NSString *type = [[part componentsSeparatedByString:@";"].firstObject
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if ([type caseInsensitiveCompare:wanted] == NSOrderedSame) return YES;
+    }
+    return NO;
+}
+
+static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *message)
+{
+    return @{@"jsonrpc": @"2.0", @"id": requestID ?: NSNull.null,
+             @"error": @{@"code": @(code), @"message": message ?: @"Protocol error"}};
+}
+
+- (int)mcpOpenRegularPath:(NSString *)path expected:(const struct stat *)expected
+{
+    int fd = wq_open_for_reading(path);
+    struct stat opened;
+    if (fd < 0 || fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) ||
+        (expected && (opened.st_dev != expected->st_dev || opened.st_ino != expected->st_ino)) ||
+        ![self isInsideShared:fd]) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+- (void)respondMCP:(int)fd status:(int)status object:(NSDictionary *)object version:(NSString *)version
+{
+    NSData *body = [NSJSONSerialization dataWithJSONObject:object options:NSJSONWritingFragmentsAllowed error:nil] ?: [NSData data];
+    NSMutableDictionary *headers = [NSMutableDictionary dictionary];
+    if (version.length) headers[@"MCP-Protocol-Version"] = version;
+    [self respond:fd status:status type:@"application/json" body:body head:NO extra:headers];
+}
+
+- (void)handleMCP:(int)fd headers:(NSDictionary<NSString *,NSString *> *)headers early:(NSData *)early
+{
+    void (^log)(NSString *) = self.requestHandler;
+    if (log) dispatch_async(dispatch_get_main_queue(), ^{ log(@"POST /mcp"); });
+
+    NSString *accept = headers[@"accept"] ?: @"";
+    if (!WQWebMCPAcceptsType(accept, @"application/json") ||
+        !WQWebMCPAcceptsType(accept, @"text/event-stream")) {
+        [self respond:fd status:406 type:@"text/plain; charset=utf-8"
+                 body:[@"MCP Accept must include application/json and text/event-stream" dataUsingEncoding:NSUTF8StringEncoding]
+                 head:NO extra:nil];
+        return;
+    }
+    NSString *contentType = headers[@"content-type"].lowercaseString ?: @"";
+    if (![contentType isEqualToString:@"application/json"] && ![contentType hasPrefix:@"application/json;"]) {
+        [self respond:fd status:400 type:@"text/plain; charset=utf-8" body:[@"MCP requires application/json" dataUsingEncoding:NSUTF8StringEncoding]
+                 head:NO extra:nil];
+        return;
+    }
+    if (headers[@"transfer-encoding"]) {
+        [self respond:fd status:400 type:@"text/plain; charset=utf-8" body:[@"Transfer-Encoding is not supported" dataUsingEncoding:NSUTF8StringEncoding]
+                 head:NO extra:nil];
+        return;
+    }
+    unsigned long long contentLength = 0;
+    if (!WQWebParseUnsigned(headers[@"content-length"], &contentLength) || contentLength > kWQWebMCPMaxBody) {
+        [self respond:fd status:400 type:@"text/plain; charset=utf-8" body:[@"Invalid or oversized Content-Length" dataUsingEncoding:NSUTF8StringEncoding]
+                 head:NO extra:nil];
+        return;
+    }
+    NSMutableData *body = [NSMutableData dataWithData:[early subdataWithRange:NSMakeRange(0, MIN((NSUInteger)contentLength, early.length))]];
+    char chunk[16384];
+    while (body.length < contentLength) {
+        size_t wanted = MIN(sizeof chunk, (size_t)(contentLength - body.length));
+        ssize_t n = recv(fd, chunk, wanted, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return;
+        [body appendBytes:chunk length:(NSUInteger)n];
+    }
+    id message = [NSJSONSerialization JSONObjectWithData:body options:NSJSONReadingFragmentsAllowed error:nil];
+    if (![message isKindOfClass:NSDictionary.class]) {
+        [self respondMCP:fd status:400 object:WQWebMCPRPCError(NSNull.null, -32700, @"Parse error") version:nil];
+        return;
+    }
+    NSDictionary *request = message;
+    id requestID = request[@"id"];
+    BOOL hasID = request[@"id"] != nil;
+    NSString *method = [request[@"method"] isKindOfClass:NSString.class] ? request[@"method"] : nil;
+    NSDictionary *params = [request[@"params"] isKindOfClass:NSDictionary.class] ? request[@"params"] : @{};
+    BOOL invalidID = hasID && (![requestID isKindOfClass:NSString.class] &&
+        (![requestID isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)requestID) == CFBooleanGetTypeID() ||
+         floor([requestID doubleValue]) != [requestID doubleValue]));
+    if (![request[@"jsonrpc"] isEqual:@"2.0"] || !method ||
+        (request[@"params"] && ![request[@"params"] isKindOfClass:NSDictionary.class]) ||
+        invalidID) {
+        [self respondMCP:fd status:400 object:WQWebMCPRPCError(hasID ? requestID : NSNull.null, -32600, @"Invalid Request") version:nil];
+        return;
+    }
+    NSString *version = headers[@"mcp-protocol-version"];
+    if (![method isEqualToString:@"initialize"] && !WQWebMCPVersionSupported(version)) {
+        if (hasID) [self respondMCP:fd status:400 object:WQWebMCPRPCError(requestID, -32600, @"A supported MCP-Protocol-Version header is required") version:nil];
+        else [self respond:fd status:400 type:@"application/json" body:[NSData data] head:NO extra:nil];
+        return;
+    }
+    if ([method hasPrefix:@"notifications/"]) {
+        if (hasID) [self respondMCP:fd status:400 object:WQWebMCPRPCError(requestID, -32600, @"Notifications must not include an id") version:nil];
+        else [self respond:fd status:202 type:@"application/json" body:[NSData data] head:NO extra:nil];
+        return;
+    }
+    if (!hasID) {
+        [self respondMCP:fd status:400 object:WQWebMCPRPCError(NSNull.null, -32600, @"Requests must include an id") version:version];
+        return;
+    }
+
+    NSDictionary *result = nil;
+    if ([method isEqualToString:@"initialize"]) {
+        NSString *requested = [params[@"protocolVersion"] isKindOfClass:NSString.class] ? params[@"protocolVersion"] : nil;
+        NSDictionary *clientInfo = [params[@"clientInfo"] isKindOfClass:NSDictionary.class] ? params[@"clientInfo"] : nil;
+        NSDictionary *clientCapabilities = [params[@"capabilities"] isKindOfClass:NSDictionary.class] ? params[@"capabilities"] : nil;
+        if (!requested.length || !clientInfo[@"name"] || ![clientInfo[@"name"] isKindOfClass:NSString.class] ||
+            ![clientInfo[@"name"] length] || !clientInfo[@"version"] ||
+            ![clientInfo[@"version"] isKindOfClass:NSString.class] || ![clientInfo[@"version"] length] || !clientCapabilities) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"initialize requires protocolVersion, clientInfo name/version, and capabilities") version:nil];
+            return;
+        }
+        version = WQWebMCPVersionSupported(requested) ? requested : @"2025-11-25";
+        result = @{@"protocolVersion": version,
+                   @"capabilities": @{@"tools": @{}, @"resources": @{}, @"prompts": @{}, @"completions": @{}},
+                   @"serverInfo": @{@"name": @"WQ Files", @"version": NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"0"},
+                   @"instructions": @"File tools and resources are restricted to the folder shared in WQ Files. File changes are disabled until Allow MCP Changes is enabled in the sharing screen."};
+    } else if ([method isEqualToString:@"ping"]) {
+        result = @{};
+    } else if ([method isEqualToString:@"tools/list"]) {
+        result = @{@"tools": [self mcpTools]};
+    } else if ([method isEqualToString:@"resources/list"]) {
+        NSArray *resources = [self mcpResources];
+        unsigned long long offset = 0;
+        NSString *cursor = [params[@"cursor"] isKindOfClass:NSString.class] ? params[@"cursor"] : nil;
+        if (params[@"cursor"] && (!cursor.length || !WQWebParseUnsigned(cursor, &offset) || offset > resources.count)) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"Invalid resources/list cursor") version:version];
+            return;
+        }
+        NSUInteger start = (NSUInteger)offset;
+        NSUInteger end = MIN(resources.count, start + 100);
+        NSMutableDictionary *page = [@{@"resources": [resources subarrayWithRange:NSMakeRange(start, end - start)]} mutableCopy];
+        if (end < resources.count) page[@"nextCursor"] = [NSString stringWithFormat:@"%lu", (unsigned long)end];
+        result = page;
+    } else if ([method isEqualToString:@"resources/templates/list"]) {
+        result = @{@"resourceTemplates": @[@{
+            @"uriTemplate": @"wqfile://shared/{path}", @"name": @"Shared file",
+            @"description": @"Read a regular file beneath the selected shared folder. Large files are limited to 512 KiB per resource read; use the read_file tool with offset and length for chunked access.",
+            @"mimeType": @"application/octet-stream"}]};
+    } else if ([method isEqualToString:@"resources/read"]) {
+        NSString *uri = [params[@"uri"] isKindOfClass:NSString.class] ? params[@"uri"] : nil;
+        if (!uri) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"resources/read requires a uri") version:version];
+            return;
+        }
+        result = [self mcpReadResource:uri];
+        if (result[@"__rpc_error"]) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, result[@"__rpc_error"]) version:version];
+            return;
+        }
+    } else if ([method isEqualToString:@"prompts/list"]) {
+        result = @{@"prompts": [self mcpPrompts]};
+    } else if ([method isEqualToString:@"prompts/get"]) {
+        NSString *name = [params[@"name"] isKindOfClass:NSString.class] ? params[@"name"] : nil;
+        NSDictionary *arguments = [params[@"arguments"] isKindOfClass:NSDictionary.class] ? params[@"arguments"] : @{};
+        if (!name || (params[@"arguments"] && ![params[@"arguments"] isKindOfClass:NSDictionary.class])) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"Invalid prompts/get parameters") version:version];
+            return;
+        }
+        result = [self mcpGetPrompt:name arguments:arguments];
+        if ([result[@"isError"] boolValue]) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, result[@"error"] ?: @"Invalid prompt") version:version];
+            return;
+        }
+    } else if ([method isEqualToString:@"completion/complete"]) {
+        result = [self mcpComplete:params];
+    } else if ([method isEqualToString:@"tools/call"]) {
+        NSString *name = [params[@"name"] isKindOfClass:NSString.class] ? params[@"name"] : nil;
+        NSDictionary *arguments = [params[@"arguments"] isKindOfClass:NSDictionary.class] ? params[@"arguments"] : @{};
+        if (!name || (params[@"arguments"] && ![params[@"arguments"] isKindOfClass:NSDictionary.class])) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"Invalid tools/call parameters") version:version];
+            return;
+        }
+        NSArray *knownNames = [[self mcpTools] valueForKey:@"name"];
+        if (![knownNames containsObject:name]) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"Unknown tool") version:version];
+            return;
+        }
+        result = [self mcpToolCall:name arguments:arguments];
+    } else {
+        [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32601, @"Method not found") version:version];
+        return;
+    }
+    [self respondMCP:fd status:200 object:@{@"jsonrpc": @"2.0", @"id": requestID, @"result": result ?: @{}} version:version];
+}
+
+- (NSArray<NSDictionary *> *)mcpResources
+{
+    NSString *error = nil;
+    NSArray<WQWebItem *> *items = [self itemsIn:_root components:@[] error:&error];
+    if (!items) return @[];
+    NSMutableArray *resources = [NSMutableArray new];
+    for (WQWebItem *item in items) {
+        if (!item.isDir && !item.isLink) {
+            NSString *uri = [NSString stringWithFormat:@"wqfile://shared/%@", WQWebEncodePath(@[item.name])];
+            UTType *type = [UTType typeWithFilenameExtension:item.name.pathExtension];
+            [resources addObject:@{@"uri": uri, @"name": item.name,
+                                   @"description": @"File in the selected shared folder.",
+                                   @"mimeType": type.preferredMIMEType ?: @"application/octet-stream"}];
+        }
+    }
+    return resources;
+}
+
+- (NSDictionary *)mcpReadResource:(NSString *)uri
+{
+    NSURLComponents *url = [NSURLComponents componentsWithString:uri];
+    if (![url.scheme.lowercaseString isEqualToString:@"wqfile"] || ![url.host.lowercaseString isEqualToString:@"shared"] ||
+        url.user.length || url.password.length || url.port || url.query || url.fragment ||
+        ![url.percentEncodedPath hasPrefix:@"/"])
+        return @{@"__rpc_error": @"Unsupported or invalid resource URI"};
+    NSString *encoded = [url.percentEncodedPath substringFromIndex:1];
+    NSArray<NSString *> *components = WQWebPathComponents(encoded);
+    if (!components.count) return @{@"__rpc_error": @"A resource URI must identify a file"};
+    struct stat expected;
+    NSString *path = [self resolve:components stat:&expected];
+    if (!path || !S_ISREG(expected.st_mode)) return @{@"__rpc_error": @"Resource is not a regular file in the selected shared folder"};
+    int fd = [self mcpOpenRegularPath:path expected:&expected];
+    struct stat opened;
+    if (fd < 0 || fstat(fd, &opened) != 0 || opened.st_size < 0) {
+        if (fd >= 0) close(fd);
+        return @{@"__rpc_error": @"The resource changed or could not be opened"};
+    }
+    NSUInteger length = (NSUInteger)MIN((unsigned long long)opened.st_size, (unsigned long long)kWQWebMCPMaxRead);
+    NSMutableData *data = [NSMutableData dataWithLength:length];
+    NSUInteger count = 0;
+    BOOL failed = NO;
+    while (count < length) {
+        ssize_t n = pread(fd, (uint8_t *)data.mutableBytes + count, length - count, (off_t)count);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { failed = YES; break; }
+        if (n == 0) break;
+        count += (NSUInteger)n;
+    }
+    [data setLength:count];
+    struct stat after;
+    BOOL inside = !failed && fstat(fd, &after) == 0 && after.st_dev == opened.st_dev &&
+        after.st_ino == opened.st_ino && [self isInsideShared:fd];
+    close(fd);
+    if (!inside) return @{@"__rpc_error": @"The resource changed or is no longer inside the shared folder"};
+    NSString *canonicalURI = [NSString stringWithFormat:@"wqfile://shared/%@", WQWebEncodePath(components)];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (text) return @{@"contents": @[@{@"uri": canonicalURI, @"mimeType": @"text/plain", @"text": text}]};
+    return @{@"contents": @[@{@"uri": canonicalURI, @"mimeType": @"application/octet-stream",
+                              @"blob": [data base64EncodedStringWithOptions:0]}]};
+}
+
+- (NSArray<NSDictionary *> *)mcpPrompts
+{
+    return @[@{@"name": @"manage_shared_files", @"title": @"Manage shared files",
+               @"description": @"Help the user inspect and manage files in the folder they shared from WQ Files.",
+               @"arguments": @[@{@"name": @"task", @"description": @"What the user wants done.", @"required": @YES}]}];
+}
+
+- (NSDictionary *)mcpGetPrompt:(NSString *)name arguments:(NSDictionary *)arguments
+{
+    if (![name isEqualToString:@"manage_shared_files"]) return @{@"isError": @YES, @"error": @"Unknown prompt"};
+    NSString *task = [arguments[@"task"] isKindOfClass:NSString.class] ? arguments[@"task"] : nil;
+    if (!task.length) return @{@"isError": @YES, @"error": @"The task argument is required"};
+    return @{@"description": @"File-management guidance scoped to the user's selected folder.",
+             @"messages": @[@{@"role": @"user", @"content": @{
+                 @"type": @"text",
+                 @"text": [NSString stringWithFormat:@"Help with this file task: %@\n\nUse list_allowed_directories to confirm scope, search_files for recursive name searches, and list_directory/read_file/get_file_info or file resources to inspect items. All paths must remain relative to the selected shared folder. Never claim success unless a tool confirms it. File-changing tools require the user to enable Allow MCP Changes in WQ Files; deletes also follow the app's Allow Deleting setting and are backed up. Avoid large reads; use read_file offsets. The WQ Files server does not expose paths outside the selected shared folder.", task]} }]};
+}
+
+- (NSDictionary *)mcpComplete:(NSDictionary *)params
+{
+    NSDictionary *reference = [params[@"ref"] isKindOfClass:NSDictionary.class] ? params[@"ref"] : @{};
+    NSDictionary *argument = [params[@"argument"] isKindOfClass:NSDictionary.class] ? params[@"argument"] : @{};
+    NSString *uriTemplate = [reference[@"uri"] isKindOfClass:NSString.class] ? reference[@"uri"] : nil;
+    NSString *argumentName = [argument[@"name"] isKindOfClass:NSString.class] ? argument[@"name"] : nil;
+    NSString *prefix = [argument[@"value"] isKindOfClass:NSString.class] ? argument[@"value"] : @"";
+    if (![uriTemplate isEqualToString:@"wqfile://shared/{path}"] || ![argumentName isEqualToString:@"path"])
+        return @{@"completion": @{@"values": @[], @"total": @0, @"hasMore": @NO}};
+    NSRange slash = [prefix rangeOfString:@"/" options:NSBackwardsSearch];
+    NSString *parentText = slash.location == NSNotFound ? @"" : [prefix substringToIndex:slash.location];
+    NSString *leafPrefix = slash.location == NSNotFound ? prefix : [prefix substringFromIndex:slash.location + 1];
+    NSArray *components = WQWebMCPPathComponents(parentText);
+    struct stat st;
+    NSString *directory = components ? [self resolve:components stat:&st] : nil;
+    if (!directory || !S_ISDIR(st.st_mode)) return @{@"completion": @{@"values": @[], @"total": @0, @"hasMore": @NO}};
+    NSString *error = nil;
+    NSArray<NSString *> *names = [self listShared:directory expected:&st error:&error];
+    NSMutableArray *values = [NSMutableArray new];
+    NSUInteger total = 0;
+    for (NSString *name in names) {
+        if ([name.lowercaseString hasPrefix:leafPrefix.lowercaseString]) {
+            total++;
+            NSString *value = parentText.length ? [[parentText stringByAppendingPathComponent:name] copy] : name;
+            if (values.count < 100) [values addObject:value];
+        }
+    }
+    return @{@"completion": @{@"values": values, @"total": @(total), @"hasMore": @(total > values.count)}};
+}
+
+- (NSArray<NSDictionary *> *)mcpTools
+{
+    NSDictionary *(^property)(NSString *, NSString *) = ^NSDictionary *(NSString *type, NSString *description) {
+        return @{@"type": type, @"description": description};
+    };
+    NSDictionary *(^tool)(NSString *, NSString *, NSDictionary *, NSArray *, BOOL, BOOL) =
+    ^NSDictionary *(NSString *name, NSString *description, NSDictionary *properties, NSArray *required, BOOL readOnly, BOOL destructive) {
+        return @{@"name": name, @"description": description,
+                 @"inputSchema": @{@"type": @"object", @"properties": properties, @"required": required, @"additionalProperties": @NO},
+                 @"annotations": @{@"readOnlyHint": @(readOnly), @"destructiveHint": @(destructive),
+                                  @"idempotentHint": @(readOnly), @"openWorldHint": @NO}};
+    };
+    return @[
+        tool(@"list_allowed_directories", @"Returns the single folder shared by the user. All paths accepted by other tools are relative to it.", @{}, @[], YES, NO),
+        tool(@"list_directory", @"List immediate child files and folders. Omit path or use . for the shared folder.", @{@"path": property(@"string", @"Relative folder path.")}, @[], YES, NO),
+        tool(@"search_files", @"Search file and folder names recursively beneath a folder in the selected shared root. Results are bounded; narrow the path or query if truncated.", @{
+            @"query": property(@"string", @"Case-insensitive substring to find in each relative path."),
+            @"path": property(@"string", @"Optional relative folder to search; defaults to the shared root."),
+            @"max_results": property(@"integer", @"Optional result cap from 1 to 500; default 100.")
+        }, @[@"query"], YES, NO),
+        tool(@"read_file", @"Read a regular file as UTF-8 text or base64. Reads at most 512 KiB; use offset and length to read a larger file in chunks.", @{
+            @"path": property(@"string", @"Relative file path."), @"offset": property(@"integer", @"Byte offset (default 0)."),
+            @"length": property(@"integer", @"Bytes to read (maximum 524288; default 262144).")
+        }, @[@"path"], YES, NO),
+        tool(@"get_file_info", @"Return the type, size, and modification time of a file or folder.", @{@"path": property(@"string", @"Relative file or folder path.")}, @[@"path"], YES, NO),
+        tool(@"write_file", @"Create a new regular file or replace an existing regular file (the previous version is backed up). Requires Allow MCP Changes.", @{
+            @"path": property(@"string", @"Relative destination file path."), @"content": property(@"string", @"UTF-8 text or base64-encoded bytes."),
+            @"encoding": property(@"string", @"Optional: utf8 (default) or base64.")
+        }, @[@"path", @"content"], NO, NO),
+        tool(@"create_directory", @"Create one new folder. Requires Allow MCP Changes.", @{@"path": property(@"string", @"Relative new folder path.")}, @[@"path"], NO, NO),
+        tool(@"move_file", @"Move a file or folder into an existing destination folder without replacing any item. Requires Allow MCP Changes.", @{
+            @"source": property(@"string", @"Relative source path."), @"destination_directory": property(@"string", @"Relative existing destination folder.")
+        }, @[@"source", @"destination_directory"], NO, NO),
+        tool(@"copy_file", @"Copy a file or folder into an existing folder. Existing names are preserved by choosing a free numbered name; SQLite safety rules apply. Requires Allow MCP Changes.", @{
+            @"source": property(@"string", @"Relative source path."), @"destination_directory": property(@"string", @"Relative existing destination folder.")
+        }, @[@"source", @"destination_directory"], NO, NO),
+        tool(@"rename_file", @"Rename a file or folder without replacing any item. Requires Allow MCP Changes.", @{
+            @"path": property(@"string", @"Relative source path."), @"new_name": property(@"string", @"New single-component name.")
+        }, @[@"path", @"new_name"], NO, NO),
+        tool(@"set_file_locked", @"Set or clear the immutable lock on a regular file. iOS or file ownership may refuse the operation. Requires Allow MCP Changes.", @{
+            @"path": property(@"string", @"Relative regular-file path."), @"locked": property(@"boolean", @"Whether to lock the file.")
+        }, @[@"path", @"locked"], NO, NO),
+        tool(@"set_permissions", @"Set the rwx permission bits (0–511 decimal, equivalent to 0000–0777 octal). Only the owner or root can change them. Requires Allow MCP Changes.", @{
+            @"path": property(@"string", @"Relative regular-file or folder path."), @"mode": property(@"integer", @"Permission bits from 0 to 511 decimal.")
+        }, @[@"path", @"mode"], NO, NO),
+        tool(@"delete_file", @"Delete a regular file (backed up) or an empty folder. Requires Allow MCP Changes and the WQ Files Allow Deleting setting.", @{
+            @"path": property(@"string", @"Relative file or empty folder path.")
+        }, @[@"path"], NO, YES),
+        tool(@"delete_folder", @"Recursively delete a folder. Every regular file is backed up together in File Backups, so it can be restored. Requires Allow MCP Changes and Allow Deleting.", @{
+            @"path": property(@"string", @"Relative folder path.")
+        }, @[@"path"], NO, YES),
+        tool(@"list_recently_deleted", @"List recently deleted files within the selected shared folder that can be restored.", @{}, @[], YES, NO),
+        tool(@"restore_deleted", @"Restore a recently deleted file to its original path if that path is still free. Requires Allow MCP Changes.", @{
+            @"path": property(@"string", @"Relative original path shown by list_recently_deleted.")
+        }, @[@"path"], NO, NO),
+    ];
+}
+
+- (NSDictionary *)mcpToolCall:(NSString *)name arguments:(NSDictionary *)arguments
+{
+    NSDictionary *(^success)(NSString *, NSDictionary *) = ^NSDictionary *(NSString *text, NSDictionary *data) {
+        return @{@"content": @[@{@"type": @"text", @"text": text}], @"structuredContent": data ?: @{}};
+    };
+    NSDictionary *(^failure)(NSString *) = ^NSDictionary *(NSString *text) {
+        return @{@"content": @[@{@"type": @"text", @"text": text ?: @"Operation failed"}], @"isError": @YES};
+    };
+    NSString *(^stringArg)(NSString *, BOOL) = ^NSString *(NSString *key, BOOL required) {
+        id value = arguments[key];
+        if ([value isKindOfClass:NSString.class] && [value length]) return value;
+        return required ? nil : @"";
+    };
+    NSArray<NSString *> *(^componentsFor)(NSString *, BOOL) = ^NSArray<NSString *> *(NSString *value, BOOL allowRoot) {
+        NSArray *components = WQWebMCPPathComponents(value ?: @"");
+        return components && (allowRoot || components.count) ? components : nil;
+    };
+    NSString *(^resolve)(NSArray<NSString *> *, struct stat *) = ^NSString *(NSArray<NSString *> *components, struct stat *st) {
+        return [self resolve:components stat:st];
+    };
+    NSString *(^errorPath)(void) = ^NSString *{ return @"Invalid, unavailable, or out-of-shared-folder path"; };
+    BOOL writesAllowed = self.allowMCPWrites && !self->_entries;
+
+    if ([name isEqualToString:@"list_allowed_directories"]) {
+        NSMutableArray *roots = [NSMutableArray arrayWithObject:@{@"path": @".", @"name": self->_title ?: @"Shared folder"}];
+        return success(@"Only the selected shared folder is available.", @{@"directories": roots});
+    }
+    if ([name isEqualToString:@"search_files"]) {
+        NSString *query = stringArg(@"query", YES);
+        NSString *relative = stringArg(@"path", NO);
+        if (!query) return failure(@"query is required");
+        NSArray *baseComponents = relative ? componentsFor(relative, YES) : nil;
+        struct stat baseStat;
+        NSString *base = baseComponents ? resolve(baseComponents, &baseStat) : nil;
+        if (!base || !S_ISDIR(baseStat.st_mode)) return failure(errorPath());
+        NSUInteger limit = 100;
+        id maxValue = arguments[@"max_results"];
+        if (maxValue) {
+            if (![maxValue isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)maxValue) == CFBooleanGetTypeID() ||
+                [maxValue doubleValue] < 1 || [maxValue doubleValue] > 500 ||
+                floor([maxValue doubleValue]) != [maxValue doubleValue])
+                return failure(@"max_results must be an integer from 1 to 500");
+            limit = [maxValue unsignedIntegerValue];
+        }
+        NSString *needle = query.lowercaseString;
+        NSMutableArray<NSArray<NSString *> *> *pending = [NSMutableArray arrayWithObject:baseComponents];
+        NSMutableArray<NSDictionary *> *matches = [NSMutableArray new];
+        NSUInteger visited = 0;
+        const NSUInteger directoryLimit = 10000, depthLimit = 64;
+        BOOL limited = NO, unreadable = NO;
+        while (pending.count && matches.count < limit && visited < directoryLimit) {
+            NSArray<NSString *> *components = pending.lastObject;
+            [pending removeLastObject];
+            if (components.count > depthLimit) { limited = YES; continue; }
+            struct stat folderStat;
+            NSString *folder = resolve(components, &folderStat);
+            if (!folder || !S_ISDIR(folderStat.st_mode)) { unreadable = YES; continue; }
+            NSString *listError = nil;
+            NSArray<WQWebItem *> *items = [self itemsIn:folder components:components error:&listError];
+            if (!items) { unreadable = YES; continue; }
+            visited++;
+            for (NSUInteger index = 0; index < items.count; index++) {
+                WQWebItem *item = items[index];
+                if (item.isLink) continue;
+                NSArray *childComponents = [components arrayByAddingObject:item.name];
+                NSString *childRelative = [childComponents componentsJoinedByString:@"/"];
+                if (item.isDir) [pending addObject:childComponents];
+                if ([childRelative.lowercaseString containsString:needle]) {
+                    [matches addObject:@{@"path": childRelative, @"type": item.isDir ? @"directory" : @"file", @"size": @(item.size)}];
+                    if (matches.count >= limit) { limited = pending.count > 0 || index + 1 < items.count; break; }
+                }
+            }
+        }
+        if (pending.count || visited >= directoryLimit) limited = YES;
+        return success([NSString stringWithFormat:@"Found %lu match(es)%@%@", (unsigned long)matches.count,
+                        limited ? @"; results are limited, refine the query or search path." : @".",
+                        unreadable ? @" Some folders could not be searched." : @""],
+                       @{@"path": relative.length ? relative : @".", @"matches": matches, @"truncated": @(limited),
+                         @"someFoldersUnreadable": @(unreadable)});
+    }
+    if ([name isEqualToString:@"list_directory"]) {
+        NSString *relative = stringArg(@"path", NO);
+        NSArray *components = relative ? componentsFor(relative, YES) : nil;
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || !S_ISDIR(st.st_mode)) return failure(errorPath());
+        NSString *error = nil;
+        NSArray<WQWebItem *> *items = [self itemsIn:path components:components error:&error];
+        if (!items) return failure(error ?: @"The folder could not be listed");
+        NSMutableArray *entries = [NSMutableArray new];
+        for (WQWebItem *item in items) {
+            [entries addObject:@{@"name": item.name, @"path": [([components arrayByAddingObject:item.name] componentsJoinedByString:@"/") copy],
+                                 @"type": item.isLink ? @"link" : (item.isDir ? @"directory" : @"file"),
+                                 @"size": @(item.size), @"modified": @([item.modified timeIntervalSince1970]),
+                                 @"readable": @(item.readable)}];
+        }
+        return success([NSString stringWithFormat:@"%lu item(s)", (unsigned long)entries.count], @{@"path": relative.length ? relative : @".", @"entries": entries});
+    }
+    if ([name isEqualToString:@"read_file"]) {
+        NSString *relative = stringArg(@"path", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || !S_ISREG(st.st_mode)) return failure(errorPath());
+        unsigned long long offset = 0, length = 256 * 1024;
+        for (NSString *key in @[@"offset", @"length"]) {
+            id value = arguments[key];
+            if (!value) continue;
+            if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+                [value doubleValue] < 0 || [value doubleValue] > LLONG_MAX || floor([value doubleValue]) != [value doubleValue])
+                return failure([NSString stringWithFormat:@"%@ must be a non-negative integer", key]);
+            if ([key isEqualToString:@"offset"]) offset = [value unsignedLongLongValue];
+            else length = [value unsignedLongLongValue];
+        }
+        if (length > kWQWebMCPMaxRead || offset > (unsigned long long)st.st_size)
+            return failure(@"Offset must be within the file and length must not exceed 524288 bytes");
+        int file = [self mcpOpenRegularPath:path expected:&st];
+        struct stat opened;
+        if (file < 0 || fstat(file, &opened) != 0 || offset > (unsigned long long)opened.st_size) {
+            if (file >= 0) close(file);
+            return failure(@"The file changed or is no longer inside the shared folder");
+        }
+        NSUInteger available = (NSUInteger)MIN(length, (unsigned long long)opened.st_size - offset);
+        NSMutableData *data = [NSMutableData dataWithLength:available];
+        NSUInteger readBytes = 0;
+        BOOL readFailed = NO;
+        while (readBytes < available) {
+            ssize_t n = pread(file, (uint8_t *)data.mutableBytes + readBytes, available - readBytes, (off_t)(offset + readBytes));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { readFailed = YES; break; }
+            if (n == 0) break;
+            readBytes += (NSUInteger)n;
+        }
+        [data setLength:readBytes];
+        struct stat afterRead;
+        BOOL stillShared = fstat(file, &afterRead) == 0 && afterRead.st_dev == opened.st_dev &&
+            afterRead.st_ino == opened.st_ino && [self isInsideShared:file];
+        close(file);
+        if (readFailed || !stillShared) return failure(@"The file changed or is no longer inside the shared folder");
+        opened = afterRead;
+        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        NSString *encoding = text ? @"utf8" : @"base64";
+        NSString *content = text ?: [data base64EncodedStringWithOptions:0];
+        unsigned long long next = offset + data.length;
+        BOOL truncated = next < (unsigned long long)opened.st_size;
+        NSDictionary *output = @{@"path": relative, @"encoding": encoding, @"content": content, @"size": @((unsigned long long)opened.st_size),
+                                 @"offset": @(offset), @"nextOffset": @(next), @"truncated": @(truncated)};
+        return success([NSString stringWithFormat:@"Read %lu bytes (%@)%@", (unsigned long)data.length, encoding, truncated ? @"; read again at nextOffset for more." : @"."], output);
+    }
+    if ([name isEqualToString:@"get_file_info"]) {
+        NSString *relative = stringArg(@"path", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path) return failure(errorPath());
+        int item = -1;
+        if (S_ISREG(st.st_mode)) item = [self mcpOpenRegularPath:path expected:&st];
+        else if (S_ISDIR(st.st_mode)) {
+            item = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (item < 0 && (errno == EACCES || errno == EPERM) && wq_grant(path))
+                item = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat opened;
+            if (item >= 0 && (fstat(item, &opened) != 0 || opened.st_dev != st.st_dev ||
+                opened.st_ino != st.st_ino || ![self isInsideShared:item])) { close(item); item = -1; }
+        }
+        if (item < 0 || fstat(item, &st) != 0) {
+            if (item >= 0) close(item);
+            return failure(@"The item changed or is no longer inside the shared folder");
+        }
+        NSString *type = S_ISREG(st.st_mode) ? @"file" : (S_ISDIR(st.st_mode) ? @"directory" : (S_ISLNK(st.st_mode) ? @"link" : @"other"));
+        NSDictionary *info = @{@"path": relative, @"type": type, @"size": @((unsigned long long)st.st_size),
+                               @"modified": @((double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec / 1e9),
+                               @"readable": @(wq_stat_readable(&st))};
+        close(item);
+        return success([NSString stringWithFormat:@"%@ (%@, %llu bytes)", relative, type, (unsigned long long)st.st_size], info);
+    }
+    if ([name isEqualToString:@"list_recently_deleted"]) {
+        if (self->_entries) return success(@"Recently Deleted is available only when sharing one folder, not a virtual container root.", @{@"items": @[]});
+        NSString *problem = nil;
+        NSArray<WQDeletedItem *> *deleted = wq_recently_deleted_checked(&problem);
+        if (!deleted) return failure(problem ?: @"Recently Deleted could not be read");
+        NSString *root = WQWebRealPath(self->_root);
+        NSString *prefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+        NSMutableArray *items = [NSMutableArray new];
+        for (WQDeletedItem *item in deleted) {
+            NSString *original = WQWebRealPath(item.originalPath);
+            if (![original hasPrefix:prefix]) continue;
+            [items addObject:@{@"path": [original substringFromIndex:prefix.length], @"date": @([item.date timeIntervalSince1970]),
+                               @"size": @(item.size)}];
+        }
+        return success([NSString stringWithFormat:@"%lu restorable item(s)", (unsigned long)items.count], @{@"items": items});
+    }
+
+    if (!writesAllowed) return failure(self->_entries ? @"File changes are unavailable for this shared container root." : @"Enable Allow MCP Changes in the sharing screen before using file-change tools.");
+    NSString *error = nil;
+    if ([name isEqualToString:@"write_file"]) {
+        NSString *relative = stringArg(@"path", YES);
+        id contentValue = arguments[@"content"];
+        if (!relative || ![contentValue isKindOfClass:NSString.class]) return failure(@"path and string content are required");
+        NSString *content = contentValue;
+        NSArray *components = componentsFor(relative, NO);
+        if (!components) return failure(errorPath());
+        NSString *encoding = stringArg(@"encoding", NO);
+        NSData *data = nil;
+        if (!encoding.length || [encoding isEqualToString:@"utf8"]) data = [content dataUsingEncoding:NSUTF8StringEncoding];
+        else if ([encoding isEqualToString:@"base64"]) {
+            data = [[NSData alloc] initWithBase64EncodedString:content options:0];
+            if (!data || ![[data base64EncodedStringWithOptions:0] isEqualToString:content]) data = nil;
+        } else return failure(@"encoding must be utf8 or base64");
+        if (!data || data.length > kWQWebMCPMaxWrite) return failure(@"Invalid content or file exceeds the 2 MiB MCP write limit");
+        NSArray *parentComponents = [components subarrayWithRange:NSMakeRange(0, components.count - 1)];
+        struct stat parentStat, currentStat;
+        NSString *parent = resolve(parentComponents, &parentStat);
+        if (!parent || !S_ISDIR(parentStat.st_mode)) return failure(errorPath());
+        NSString *target = [parent stringByAppendingPathComponent:components.lastObject];
+        BOOL existed = wq_stat(target, &currentStat);
+        if (existed && !S_ISREG(currentStat.st_mode)) return failure(@"The destination is not a regular file");
+        BOOL ok = existed ? wq_write(target, data, &error) : wq_create_file(target, data, &error);
+        if (!ok) return failure(error ?: @"The file could not be written");
+        return success(existed ? @"File replaced; previous contents are in File Backups." : @"File created.",
+                       @{@"path": relative, @"bytesWritten": @(data.length), @"replaced": @(existed)});
+    }
+    if ([name isEqualToString:@"create_directory"]) {
+        NSString *relative = stringArg(@"path", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        if (!components) return failure(errorPath());
+        NSArray *parentComponents = [components subarrayWithRange:NSMakeRange(0, components.count - 1)];
+        struct stat st;
+        NSString *parent = resolve(parentComponents, &st);
+        if (!parent || !S_ISDIR(st.st_mode)) return failure(errorPath());
+        NSString *target = [parent stringByAppendingPathComponent:components.lastObject];
+        if (!wq_create_dir(target, &error)) return failure(error ?: @"The folder could not be created");
+        return success(@"Folder created.", @{@"path": relative});
+    }
+    if ([name isEqualToString:@"move_file"]) {
+        NSString *source = stringArg(@"source", YES), *destination = stringArg(@"destination_directory", YES);
+        NSArray *sourceComponents = source ? componentsFor(source, NO) : nil;
+        NSArray *destinationComponents = destination ? componentsFor(destination, YES) : nil;
+        struct stat sourceStat, destinationStat;
+        NSString *sourcePath = sourceComponents ? resolve(sourceComponents, &sourceStat) : nil;
+        NSString *destinationPath = destinationComponents ? resolve(destinationComponents, &destinationStat) : nil;
+        if (!sourcePath || !destinationPath || !S_ISDIR(destinationStat.st_mode)) return failure(errorPath());
+        if (!wq_move(sourcePath, destinationPath, &error)) return failure(error ?: @"The item could not be moved");
+        return success(@"Item moved.", @{@"source": source, @"destination_directory": destination});
+    }
+    if ([name isEqualToString:@"copy_file"]) {
+        NSString *source = stringArg(@"source", YES), *destination = stringArg(@"destination_directory", YES);
+        NSArray *sourceComponents = source ? componentsFor(source, NO) : nil;
+        NSArray *destinationComponents = destination ? componentsFor(destination, YES) : nil;
+        struct stat sourceStat, destinationStat;
+        NSString *sourcePath = sourceComponents ? resolve(sourceComponents, &sourceStat) : nil;
+        NSString *destinationPath = destinationComponents ? resolve(destinationComponents, &destinationStat) : nil;
+        if (!sourcePath || !destinationPath || !S_ISDIR(destinationStat.st_mode) ||
+            (!S_ISREG(sourceStat.st_mode) && !S_ISDIR(sourceStat.st_mode)))
+            return failure(errorPath());
+        NSArray *before = wq_list(destinationPath, &error);
+        if (!before) return failure(error ?: @"The destination folder could not be listed");
+        NSDictionary *identity = wq_identity_for_stat(&sourceStat);
+        if (wq_copy_batch(@[sourcePath], @[identity], destinationPath, nil, &error) != 0)
+            return failure(error ?: @"The item could not be copied");
+        NSMutableSet *prior = [NSMutableSet new];
+        for (NSString *entry in before) [prior addObject:entry.lowercaseString];
+        NSArray *after = wq_list(destinationPath, &error);
+        NSMutableArray *created = [NSMutableArray new];
+        for (NSString *entry in after) if (![prior containsObject:entry.lowercaseString]) [created addObject:entry];
+        return success(@"Item copied. Existing names are preserved; list the destination to see the collision-adjusted name.",
+                       @{@"source": source, @"destination_directory": destination, @"created_names": created});
+    }
+    if ([name isEqualToString:@"rename_file"]) {
+        NSString *relative = stringArg(@"path", YES), *newName = stringArg(@"new_name", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        NSArray *newComponents = newName ? componentsFor(newName, NO) : nil;
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || newComponents.count != 1) return failure(@"path and a valid single-component new_name are required");
+        if (!wq_rename(path, newComponents[0], &error)) return failure(error ?: @"The item could not be renamed");
+        return success(@"Item renamed.", @{@"path": relative, @"new_name": newComponents[0]});
+    }
+    if ([name isEqualToString:@"delete_file"]) {
+        if (!wq_deleting_allowed()) return failure(@"Turn on Allow Deleting in WQ Files before deleting files.");
+        NSString *relative = stringArg(@"path", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return failure(errorPath());
+        if (!wq_delete(path, &error)) return failure(error ?: @"The item could not be deleted");
+        return success(@"Item deleted; files are kept in File Backups. Folders must be empty.", @{@"path": relative});
+    }
+    if ([name isEqualToString:@"delete_folder"]) {
+        if (!wq_deleting_allowed()) return failure(@"Turn on Allow Deleting in WQ Files before deleting folders.");
+        NSString *relative = stringArg(@"path", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || !S_ISDIR(st.st_mode)) return failure(errorPath());
+        NSUInteger deleted = 0;
+        NSString *backup = nil;
+        NSDictionary *identity = wq_identity_for_stat(&st);
+        if (!wq_delete_tree_expecting(path, identity, nil, nil, &deleted, &backup, &error))
+            return failure(error ?: @"The folder could not be deleted");
+        return success(@"Folder deleted. Its files are backed up together in File Backups.",
+                       @{@"path": relative, @"filesBackedUp": @(deleted)});
+    }
+    if ([name isEqualToString:@"set_file_locked"]) {
+        NSString *relative = stringArg(@"path", YES);
+        id lockedValue = arguments[@"locked"];
+        if (!relative || ![lockedValue isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)lockedValue) != CFBooleanGetTypeID())
+            return failure(@"path and boolean locked are required");
+        NSArray *components = componentsFor(relative, NO);
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || !S_ISREG(st.st_mode)) return failure(@"Locking is available for regular files only");
+        if (!wq_set_locked_expecting(path, [lockedValue boolValue], wq_identity_for_stat(&st), &error))
+            return failure(error ?: @"The file lock could not be changed");
+        return success([lockedValue boolValue] ? @"File locked." : @"File unlocked.", @{@"path": relative, @"locked": lockedValue});
+    }
+    if ([name isEqualToString:@"set_permissions"]) {
+        NSString *relative = stringArg(@"path", YES);
+        id modeValue = arguments[@"mode"];
+        if (!relative || ![modeValue isKindOfClass:NSNumber.class] ||
+            CFGetTypeID((__bridge CFTypeRef)modeValue) == CFBooleanGetTypeID() ||
+            [modeValue doubleValue] < 0 || [modeValue doubleValue] > 0777 ||
+            floor([modeValue doubleValue]) != [modeValue doubleValue])
+            return failure(@"path and integer mode from 0 to 511 are required");
+        NSArray *components = componentsFor(relative, NO);
+        struct stat st;
+        NSString *path = components ? resolve(components, &st) : nil;
+        if (!path || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return failure(errorPath());
+        if (!wq_chmod_expecting(path, (mode_t)[modeValue unsignedIntValue], wq_identity_for_stat(&st), &error))
+            return failure(error ?: @"Permissions could not be changed");
+        return success(@"Permissions changed.", @{@"path": relative, @"mode": modeValue});
+    }
+    if ([name isEqualToString:@"restore_deleted"]) {
+        if (self->_entries) return failure(@"Restore Recently Deleted is available only when sharing one folder.");
+        NSString *relative = stringArg(@"path", YES);
+        NSArray *components = relative ? componentsFor(relative, NO) : nil;
+        if (!components) return failure(errorPath());
+        NSString *target = [self->_root stringByAppendingPathComponent:[components componentsJoinedByString:@"/"]];
+        NSString *problem = nil;
+        NSArray<WQDeletedItem *> *deleted = wq_recently_deleted_checked(&problem);
+        if (!deleted) return failure(problem ?: @"Recently Deleted could not be read");
+        NSString *normalizedTarget = WQWebRealPath(target);
+        NSString *root = WQWebRealPath(self->_root);
+        NSString *prefix = [root hasSuffix:@"/"] ? root : [root stringByAppendingString:@"/"];
+        if (![normalizedTarget hasPrefix:prefix]) return failure(errorPath());
+        WQDeletedItem *match = nil;
+        for (WQDeletedItem *item in deleted) if ([WQWebRealPath(item.originalPath) isEqualToString:normalizedTarget]) { match = item; break; }
+        if (!match) return failure(@"No restorable item with that original path was found");
+        if (!wq_restore_deleted(match, &error)) return failure(error ?: @"The item could not be restored");
+        return success(@"File restored to its original path.", @{@"path": relative});
+    }
+    return failure(@"Unknown tool");
 }
 
 #pragma mark Uploads
@@ -961,7 +1714,7 @@ static NSString *WQWebRealPath(NSString *path)
 - (void)respond:(int)fd status:(int)status type:(NSString *)type body:(NSData *)body head:(BOOL)head
           extra:(nullable NSDictionary<NSString *, NSString *> *)extra
 {
-    NSDictionary *reasons = @{@200: @"OK", @201: @"Created", @206: @"Partial Content", @411: @"Length Required", @507: @"Insufficient Storage", @409: @"Conflict", @302: @"Found", @400: @"Bad Request", @401: @"Unauthorized", @429: @"Too Many Requests", @503: @"Service Unavailable",
+    NSDictionary *reasons = @{@200: @"OK", @201: @"Created", @202: @"Accepted", @206: @"Partial Content", @411: @"Length Required", @507: @"Insufficient Storage", @409: @"Conflict", @302: @"Found", @400: @"Bad Request", @401: @"Unauthorized", @429: @"Too Many Requests", @503: @"Service Unavailable",
                               @403: @"Forbidden", @404: @"Not Found", @405: @"Method Not Allowed", @416: @"Range Not Satisfiable",
                               @431: @"Request Header Fields Too Large", @500: @"Internal Server Error"};
     NSMutableString *h = [NSMutableString stringWithFormat:@"HTTP/1.1 %d %@\r\nContent-Type: %@\r\nContent-Length: %lu\r\n"
@@ -1483,7 +2236,7 @@ static NSString *WQWebTone(WQWebItem *item)
     UIImage *_qr;
     // Allow Uploads starts off on every visit; Replace Existing Files is
     // remembered (it does nothing until uploads are allowed).
-    BOOL _uploadable, _allowUploads, _replaceExisting;
+    BOOL _uploadable, _allowUploads, _replaceExisting, _allowMCPWrites;
     // Going to the background during an upload: the time iOS gives to finish
     // it before sharing stops, and the check for when it has.
     UIBackgroundTaskIdentifier _finishTask;
@@ -1596,9 +2349,11 @@ static NSString *WQWebTone(WQWebItem *item)
 {
     [_server stop];
     // A new server each time: a new password.
+    _allowMCPWrites = NO;
     _server = [[WQWebServer alloc] initWithRoot:_root title:_folderTitle rootEntries:_entries];
     _server.allowUploads = _allowUploads;
     _server.replaceExisting = _replaceExisting;
+    _server.allowMCPWrites = _allowMCPWrites;
     __weak typeof(self) weakSelf = self;
     _server.requestHandler = ^(NSString *line) {
         typeof(self) me = weakSelf;
@@ -1617,6 +2372,8 @@ static NSString *WQWebTone(WQWebItem *item)
 - (void)stopSharing
 {
     [self endFinishTask];
+    _allowMCPWrites = NO;
+    _server.allowMCPWrites = NO;
     [_server stop];
     _qr = nil;
     UIApplication.sharedApplication.idleTimerDisabled = NO;
@@ -1666,8 +2423,8 @@ static NSString *WQWebTone(WQWebItem *item)
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
     if (section == 0) return 1;
-    if (section == 1) return _server.running ? 3 : 0;
-    if (section == 2) return _server.running ? 2 + (_uploadable ? 1 : 0) + (_uploadable && _allowUploads ? 1 : 0) : 1;
+    if (section == 1) return _server.running ? 4 : 0;
+    if (section == 2) return _server.running ? 2 + (_uploadable ? 2 : 0) + (_uploadable && _allowUploads ? 1 : 0) : 1;
     return _server.running ? (NSInteger)MAX(_requests.count, 1) : 0;
 }
 
@@ -1684,6 +2441,7 @@ static NSString *WQWebTone(WQWebItem *item)
         WQLocalized(wq_sharing_password() ? @"The password is the one set in Settings → Sharing Password."
                                           : @"The password changes each time; set a fixed one in Settings → Sharing Password.")];
     text = [text stringByAppendingFormat:@"\n\n%@", WQLocalized(@"The connection is not encrypted: others on the same network can read the password and the files. Share only on a network you trust.")];
+    text = [text stringByAppendingFormat:@"\n\n%@", WQVerbatim(@"MCP clients connect to the MCP Endpoint shown above with HTTP Basic authentication (user wq and the password above). Tools are restricted to the shared folder and are read-only until Allow MCP Changes is enabled.")];
     if (_uploadable) text = [text stringByAppendingFormat:@"\n\n%@", _allowUploads && _replaceExisting
         ? WQLocalized(@"Allow Uploads: the browser can add files to this folder and its subfolders. Replace Existing Files is on: an upload replaces the file with the same name, and the old file is kept in File Backups. Folders are never replaced, and nothing is deleted.")
         : WQLocalized(@"Allow Uploads: the browser can add files to this folder and its subfolders. Nothing is overwritten or deleted: a file whose name is taken is saved as “name 2”.")];
@@ -1740,11 +2498,11 @@ static NSString *WQWebTone(WQWebItem *item)
     }
     if (indexPath.section == 1) {
         c = [UIListContentConfiguration valueCellConfiguration];
-        NSArray *titles = @[@"Address", @"User", @"Password"];
-        NSArray *values = @[_server.address ?: @"", _server.user, _server.password];
-        c.text = WQLocalized(titles[(NSUInteger)indexPath.row]);
+        NSArray *titles = @[@"Address", @"Address", @"User", @"Password"];
+        NSArray *values = @[_server.address ?: @"", [(_server.address ?: @"") stringByAppendingString:@"mcp"], _server.user, _server.password];
+        c.text = indexPath.row == 1 ? WQVerbatim(@"MCP Endpoint") : WQLocalized(titles[(NSUInteger)indexPath.row]);
         c.secondaryText = values[(NSUInteger)indexPath.row];
-        c.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:17 weight:indexPath.row == 2 ? UIFontWeightSemibold : UIFontWeightRegular];
+        c.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:17 weight:indexPath.row == 3 ? UIFontWeightSemibold : UIFontWeightRegular];
         c.secondaryTextProperties.color = UIColor.labelColor;
         c.prefersSideBySideTextAndSecondaryText = YES;
         cell.contentConfiguration = c;
@@ -1797,6 +2555,26 @@ static NSString *WQWebTone(WQWebItem *item)
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
+    if (indexPath.section == 2 && _server.running && _uploadable &&
+        indexPath.row == 2 + (_allowUploads ? 1 : 0)) {
+        c = [UIListContentConfiguration cellConfiguration];
+        c.text = WQVerbatim(@"Allow MCP Changes");
+        c.image = [UIImage systemImageNamed:@"terminal"];
+        cell.contentConfiguration = c;
+        UISwitch *toggle = [UISwitch new];
+        toggle.on = _allowMCPWrites;
+        __weak typeof(self) weakSelf = self;
+        [toggle addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            typeof(self) me = weakSelf;
+            if (!me) return;
+            me->_allowMCPWrites = ((UISwitch *)action.sender).isOn;
+            me->_server.allowMCPWrites = me->_allowMCPWrites;
+            [me reloadSharingFooter];
+        }] forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
     if (indexPath.section == 2) {
         c = [UIListContentConfiguration cellConfiguration];
         BOOL stop = _server.running && indexPath.row == [self tableView:tableView numberOfRowsInSection:2] - 1;
@@ -1827,14 +2605,14 @@ static NSString *WQWebTone(WQWebItem *item)
 {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 1) {
-        NSArray *values = @[_server.address ?: @"", _server.user, _server.password];
+        NSArray *values = @[_server.address ?: @"", [(_server.address ?: @"") stringByAppendingString:@"mcp"], _server.user, _server.password];
         [self copyText:values[(NSUInteger)indexPath.row]];
     } else if (indexPath.section == 2) {
         if (_server.running && indexPath.row == 0) [self copyText:_server.address];
         else if (_server.running && indexPath.row == [self tableView:tableView numberOfRowsInSection:2] - 1) {
             [self stopSharing]; _problem = nil; [tableView reloadData];
         }
-        else if (_server.running) return;   // the Allow Uploads and Replace Existing Files switch rows
+        else if (_server.running) return;   // the upload and MCP permission switches
         else [self startSharing];
     }
 }

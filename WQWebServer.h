@@ -46,6 +46,9 @@ NS_ASSUME_NONNULL_BEGIN
 // Uploads being received or written right now. The sharing screen waits for
 // them (briefly) before stopping when WQ Files goes to the background.
 @property (nonatomic, readonly) NSUInteger activeUploads;
+// MCP tools are available at /mcp while sharing. Mutating tools are refused
+// until this is turned on; the sharing screen resets it to off each visit.
+@property (atomic) BOOL allowMCPWrites;
 // Called on the main queue for each served request ("GET /browse/…").
 @property (nonatomic, copy, nullable) void (^requestHandler)(NSString *line);
 @end
