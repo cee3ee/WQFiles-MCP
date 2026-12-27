@@ -422,12 +422,21 @@ any browser on the same Wi-Fi (address and QR code on screen).
   nothing is deleted.
 - Password protected: user `wq`, a new random password each time, or a fixed
   one in **Settings → Sharing Password** (kept in the keychain).
+- MCP clients can connect to the displayed **MCP Endpoint** using HTTP Basic
+  authentication. The Streamable HTTP endpoint implements MCP initialization,
+  ping, tool discovery and tool calls. Its tools list and read files, read file
+  metadata, create and edit files, create folders, move and rename items, and
+  delete files or empty folders. Paths stay inside the shared folder; file
+  replacements and deletions are backed up.
+- **Allow MCP Changes** is off by default and resets each time the sharing
+  screen is opened. Turn it on only while you trust the connected agent.
 - It stops when you close the screen or leave WQ Files. The page follows the
   design and theme.
 
 > [!CAUTION]
 > The connection is **not encrypted**: others on the same network can read
-> the password and the files. Share only on a network you trust.
+> the password and the files, or use the MCP tools while sharing is active.
+> Share only on a network you trust.
 
 ### Log
 

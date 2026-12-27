@@ -22,6 +22,12 @@ int main(void)
         check([WQWebPathComponents(@"Documents/a%20b.txt") isEqualToArray:(@[@"Documents", @"a b.txt"])], @"percent-encoding is decoded");
         check([WQWebPathComponents(@"") isEqualToArray:@[]] && [WQWebPathComponents(@"//a///b/") isEqualToArray:(@[@"a", @"b"])],
               @"empty parts are dropped");
+        check([WQWebMCPPathComponents(@"folder/a%20b") isEqualToArray:(@[@"folder", @"a%20b"])],
+              @"MCP paths keep literal percent escapes");
+        check([WQWebMCPPathComponents(@".") isEqualToArray:@[]] &&
+              [WQWebMCPPathComponents(@"folder/") isEqualToArray:(@[@"folder"])], @"MCP root and trailing slash");
+        for (NSString *bad in @[@"/absolute", @"../escape", @"folder/../../escape", @"folder\\escape", @".wq-upload-stage"])
+            check(WQWebMCPPathComponents(bad) == nil, [@"refused MCP path: " stringByAppendingString:bad]);
         for (NSString *bad in @[@"..", @"a/../b", @"a/./b", @"%2e%2e/x", @"a/%2E%2E", @"a%2Fb", @"a%5Cb", @"a%00b", @".wq-upload-1", @"x/.WQ-UPLOAD-abc"])
             check(WQWebPathComponents(bad) == nil, [@"refused path: " stringByAppendingString:bad]);
         check([WQWebPathComponents(@"..a/b..") isEqualToArray:(@[@"..a", @"b.."])], @"dots inside a name are fine");

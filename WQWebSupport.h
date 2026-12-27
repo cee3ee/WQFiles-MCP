@@ -68,6 +68,25 @@ static inline NSArray<NSString *> *_Nullable WQWebPathComponents(NSString *encod
     return out;
 }
 
+// MCP paths are already decoded JSON strings, unlike paths from browser URLs.
+// Keep the same root-relative contract without interpreting literal percent
+// signs as URL escapes.
+static inline NSArray<NSString *> *_Nullable WQWebMCPPathComponents(NSString *path)
+{
+    if (![path isKindOfClass:NSString.class] || [path hasPrefix:@"/"] || [path containsString:@"\\"] ||
+        [path rangeOfString:@"\0"].location != NSNotFound) return nil;
+    if ([path isEqualToString:@"."] || [path isEqualToString:@"./"]) path = @"";
+    NSMutableArray<NSString *> *out = [NSMutableArray new];
+    for (NSString *component in [path componentsSeparatedByString:@"/"]) {
+        if (!component.length) continue;
+        if ([component isEqualToString:@"."] || [component isEqualToString:@".."] ||
+            [component.lowercaseString hasPrefix:kWQUploadStagePrefix] ||
+            strlen(component.fileSystemRepresentation) > 255) return nil;
+        [out addObject:component];
+    }
+    return out;
+}
+
 static inline NSString *WQWebHTMLEscape(NSString *text)
 {
     NSMutableString *s = [NSMutableString stringWithCapacity:text.length + 8];
