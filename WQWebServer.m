@@ -567,7 +567,7 @@ static NSString *WQWebRealPath(NSString *path)
             NSUInteger bodyStart = end.location + 4;
             [self handleMCP:fd headers:headers early:[buffer subdataWithRange:NSMakeRange(bodyStart, buffer.length - bodyStart)]];
         } else {
-            [self respond:fd status:405 type:@"application/json" body:[NSData data] head:NO extra:@{@"Allow": @"POST, GET"}];
+            [self respond:fd status:405 type:@"application/json" body:[NSData data] head:NO extra:@{@"Allow": @"POST"}];
         }
         return;
     }
@@ -651,7 +651,17 @@ static const NSUInteger kWQWebMCPMaxWrite = 2 * 1024 * 1024;
 
 static BOOL WQWebMCPVersionSupported(NSString *version)
 {
-    return version.length && [@[@"2025-11-25", @"2025-06-18", @"2025-03-26", @"2024-11-05"] containsObject:version];
+    return version.length && [@[@"2025-11-25", @"2025-06-18", @"2025-03-26"] containsObject:version];
+}
+
+static BOOL WQWebMCPAcceptsType(NSString *header, NSString *wanted)
+{
+    for (NSString *part in [header componentsSeparatedByString:@","]) {
+        NSString *type = [[part componentsSeparatedByString:@";"].firstObject
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if ([type caseInsensitiveCompare:wanted] == NSOrderedSame) return YES;
+    }
+    return NO;
 }
 
 static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *message)
@@ -686,6 +696,14 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
     void (^log)(NSString *) = self.requestHandler;
     if (log) dispatch_async(dispatch_get_main_queue(), ^{ log(@"POST /mcp"); });
 
+    NSString *accept = headers[@"accept"] ?: @"";
+    if (!WQWebMCPAcceptsType(accept, @"application/json") ||
+        !WQWebMCPAcceptsType(accept, @"text/event-stream")) {
+        [self respond:fd status:406 type:@"text/plain; charset=utf-8"
+                 body:[@"MCP Accept must include application/json and text/event-stream" dataUsingEncoding:NSUTF8StringEncoding]
+                 head:NO extra:nil];
+        return;
+    }
     NSString *contentType = headers[@"content-type"].lowercaseString ?: @"";
     if (![contentType isEqualToString:@"application/json"] && ![contentType hasPrefix:@"application/json;"]) {
         [self respond:fd status:400 type:@"text/plain; charset=utf-8" body:[@"MCP requires application/json" dataUsingEncoding:NSUTF8StringEncoding]
@@ -743,18 +761,22 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
         return;
     }
     if (!hasID) {
-        [self respond:fd status:202 type:@"application/json" body:[NSData data] head:NO extra:nil];
+        [self respondMCP:fd status:400 object:WQWebMCPRPCError(NSNull.null, -32600, @"Requests must include an id") version:version];
         return;
     }
 
     NSDictionary *result = nil;
     if ([method isEqualToString:@"initialize"]) {
         NSString *requested = [params[@"protocolVersion"] isKindOfClass:NSString.class] ? params[@"protocolVersion"] : nil;
-        if (!WQWebMCPVersionSupported(requested)) {
-            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"Unsupported MCP protocol version") version:nil];
+        NSDictionary *clientInfo = [params[@"clientInfo"] isKindOfClass:NSDictionary.class] ? params[@"clientInfo"] : nil;
+        NSDictionary *clientCapabilities = [params[@"capabilities"] isKindOfClass:NSDictionary.class] ? params[@"capabilities"] : nil;
+        if (!requested.length || !clientInfo[@"name"] || ![clientInfo[@"name"] isKindOfClass:NSString.class] ||
+            ![clientInfo[@"name"] length] || !clientInfo[@"version"] ||
+            ![clientInfo[@"version"] isKindOfClass:NSString.class] || ![clientInfo[@"version"] length] || !clientCapabilities) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"initialize requires protocolVersion, clientInfo name/version, and capabilities") version:nil];
             return;
         }
-        version = requested;
+        version = WQWebMCPVersionSupported(requested) ? requested : @"2025-11-25";
         result = @{@"protocolVersion": version,
                    @"capabilities": @{@"tools": @{}, @"resources": @{}, @"prompts": @{}, @"completions": @{}},
                    @"serverInfo": @{@"name": @"WQ Files", @"version": NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"0"},
@@ -764,7 +786,18 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
     } else if ([method isEqualToString:@"tools/list"]) {
         result = @{@"tools": [self mcpTools]};
     } else if ([method isEqualToString:@"resources/list"]) {
-        result = @{@"resources": [self mcpResources]};
+        NSArray *resources = [self mcpResources];
+        unsigned long long offset = 0;
+        NSString *cursor = [params[@"cursor"] isKindOfClass:NSString.class] ? params[@"cursor"] : nil;
+        if (params[@"cursor"] && (!cursor.length || !WQWebParseUnsigned(cursor, &offset) || offset > resources.count)) {
+            [self respondMCP:fd status:200 object:WQWebMCPRPCError(requestID, -32602, @"Invalid resources/list cursor") version:version];
+            return;
+        }
+        NSUInteger start = (NSUInteger)offset;
+        NSUInteger end = MIN(resources.count, start + 100);
+        NSMutableDictionary *page = [@{@"resources": [resources subarrayWithRange:NSMakeRange(start, end - start)]} mutableCopy];
+        if (end < resources.count) page[@"nextCursor"] = [NSString stringWithFormat:@"%lu", (unsigned long)end];
+        result = page;
     } else if ([method isEqualToString:@"resources/templates/list"]) {
         result = @{@"resourceTemplates": @[@{
             @"uriTemplate": @"wqfile://shared/{path}", @"name": @"Shared file",
@@ -915,14 +948,15 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
     NSString *error = nil;
     NSArray<NSString *> *names = [self listShared:directory expected:&st error:&error];
     NSMutableArray *values = [NSMutableArray new];
+    NSUInteger total = 0;
     for (NSString *name in names) {
         if ([name.lowercaseString hasPrefix:leafPrefix.lowercaseString]) {
+            total++;
             NSString *value = parentText.length ? [[parentText stringByAppendingPathComponent:name] copy] : name;
-            [values addObject:value];
-            if (values.count == 100) break;
+            if (values.count < 100) [values addObject:value];
         }
     }
-    return @{@"completion": @{@"values": values, @"total": @(values.count), @"hasMore": @NO}};
+    return @{@"completion": @{@"values": values, @"total": @(total), @"hasMore": @(total > values.count)}};
 }
 
 - (NSArray<NSDictionary *> *)mcpTools
@@ -1022,7 +1056,8 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
         id maxValue = arguments[@"max_results"];
         if (maxValue) {
             if (![maxValue isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)maxValue) == CFBooleanGetTypeID() ||
-                [maxValue integerValue] < 1 || [maxValue integerValue] > 500)
+                [maxValue doubleValue] < 1 || [maxValue doubleValue] > 500 ||
+                floor([maxValue doubleValue]) != [maxValue doubleValue])
                 return failure(@"max_results must be an integer from 1 to 500");
             limit = [maxValue unsignedIntegerValue];
         }
@@ -1043,15 +1078,16 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
             NSArray<WQWebItem *> *items = [self itemsIn:folder components:components error:&listError];
             if (!items) { unreadable = YES; continue; }
             visited++;
-            for (WQWebItem *item in items) {
+            for (NSUInteger index = 0; index < items.count; index++) {
+                WQWebItem *item = items[index];
                 if (item.isLink) continue;
                 NSArray *childComponents = [components arrayByAddingObject:item.name];
                 NSString *childRelative = [childComponents componentsJoinedByString:@"/"];
+                if (item.isDir) [pending addObject:childComponents];
                 if ([childRelative.lowercaseString containsString:needle]) {
                     [matches addObject:@{@"path": childRelative, @"type": item.isDir ? @"directory" : @"file", @"size": @(item.size)}];
-                    if (matches.count >= limit) { limited = pending.count > 0 || visited < directoryLimit; break; }
+                    if (matches.count >= limit) { limited = pending.count > 0 || index + 1 < items.count; break; }
                 }
-                if (item.isDir) [pending addObject:childComponents];
             }
         }
         if (pending.count || visited >= directoryLimit) limited = YES;
@@ -1303,7 +1339,8 @@ static NSDictionary *WQWebMCPRPCError(id requestID, NSInteger code, NSString *me
         id modeValue = arguments[@"mode"];
         if (!relative || ![modeValue isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)modeValue) == CFBooleanGetTypeID() ||
-            [modeValue longLongValue] < 0 || [modeValue longLongValue] > 0777)
+            [modeValue doubleValue] < 0 || [modeValue doubleValue] > 0777 ||
+            floor([modeValue doubleValue]) != [modeValue doubleValue])
             return failure(@"path and integer mode from 0 to 511 are required");
         NSArray *components = componentsFor(relative, NO);
         struct stat st;

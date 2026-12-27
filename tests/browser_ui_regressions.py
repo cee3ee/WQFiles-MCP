@@ -56,8 +56,17 @@ require(web, 'lang=\\"%@\\" dir=\\"%@\\"', "browser uses the selected language's
 require(web, 'if ([target isEqualToString:@"/mcp"])', "authenticated MCP endpoint shares the existing listener")
 require(web, '@"MCP-Protocol-Version"', "MCP protocol version negotiation")
 for tool in ("list_allowed_directories", "list_directory", "read_file", "get_file_info",
-             "write_file", "create_directory", "move_file", "rename_file", "delete_file"):
+             "search_files", "write_file", "create_directory", "move_file", "copy_file",
+             "rename_file", "set_file_locked", "set_permissions", "delete_file", "delete_folder",
+             "list_recently_deleted", "restore_deleted"):
     require(web, f'tool(@"{tool}"', f"MCP {tool} tool")
+for method in ("resources/list", "resources/templates/list", "resources/read",
+               "prompts/list", "prompts/get", "completion/complete"):
+    require(web, f'@"{method}"', f"MCP {method} method")
+require(web, '"2025-11-25"', "MCP latest protocol version")
+require(web, '"nextCursor"', "MCP resources pagination")
+require(web, '"text/event-stream"', "Streamable HTTP Accept validation")
+require(web, '"MCP-Protocol-Version"', "MCP version header")
 require(web, "if (!writesAllowed)", "MCP mutations require explicit user permission")
 require(web, "pread(file, (uint8_t *)data.mutableBytes + readBytes", "MCP reads use a verified, bounded file descriptor")
 require(web, "File replaced; previous contents are in File Backups.", "MCP replacements preserve a backup")
